@@ -187,11 +187,11 @@ async def stream_chat(
         "messages": messages,
         "stream": True,
         "temperature": 0.1,
-        "max_tokens": 1024 if images else 768,
+        "max_tokens": 2048,
         "stop": ["<|im_end|>", "<|endoftext|>", "<|im_start|>", "<end_of_turn>", "<eos>"],
     }
 
-    req_timeout = httpx.Timeout(connect=8.0, read=60.0, write=15.0, pool=8.0)
+    req_timeout = httpx.Timeout(connect=8.0, read=90.0, write=15.0, pool=8.0)
 
     # Attempt request with automatic retry if socket was closed by server during idle
     for attempt in range(2):

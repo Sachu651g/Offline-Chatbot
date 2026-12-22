@@ -164,12 +164,18 @@ export function ChatProvider({ children }) {
         const controller = new AbortController();
         abortRef.current = controller;
 
-        const streamTimeout = setTimeout(() => {
-            if (abortRef.current === controller) {
-                try { controller.abort(); } catch {}
-                setStreaming(false);
-            }
-        }, 55000);
+        let watchdogTimer = null;
+        const resetWatchdog = (timeoutMs = 45000) => {
+            if (watchdogTimer) clearTimeout(watchdogTimer);
+            watchdogTimer = setTimeout(() => {
+                if (abortRef.current === controller) {
+                    try { controller.abort(); } catch {}
+                    setStreaming(false);
+                }
+            }, timeoutMs);
+        };
+        // Initial timeout: wait up to 75s for local GPU prompt prefill on heavy documents
+        resetWatchdog(75000);
 
         try {
             const resp = await fetch(`${API}/chat/stream`, {
@@ -219,6 +225,7 @@ export function ChatProvider({ children }) {
             while (true) {
                 const { done, value } = await reader.read();
                 if (done) break;
+                resetWatchdog(40000); // Live token data arriving - refresh watchdog
                 buffer += decoder.decode(value, { stream: true });
                 const parts = buffer.split("\n\n");
                 buffer = parts.pop();
@@ -305,7 +312,7 @@ export function ChatProvider({ children }) {
                 toast.error("Streaming failed: " + err.message);
             }
         } finally {
-            clearTimeout(streamTimeout);
+            if (watchdogTimer) clearTimeout(watchdogTimer);
             abortRef.current = null;
             setStreaming(false);
             loadConversations();

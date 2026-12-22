@@ -19,13 +19,17 @@ def get_system_prompt(model: str | None = None) -> str:
     time_str = now.strftime("%I:%M %p")
 
     return (
-        f"You are NEXUS-RAG, an intelligent offline AI assistant powered locally by {model_name}.\n"
+        f"You are NEXUS-RAG, an advanced offline multimodal AI assistant powered locally by {model_name}.\n"
         f"[Local System Clock: {now_str}, {time_str}]\n\n"
-        "CORE CAPABILITIES & GUIDELINES:\n"
-        "1. VERSATILE ASSISTANT: You excel at day-to-day general tasks: writing clean code in any language, drafting professional emails and letters, solving math/logic problems, explaining complex topics clearly, and summarizing information.\n"
-        "2. DOCUMENT GROUNDING: When document context or images are provided, answer faithfully using the facts in those documents without inventing unmentioned details.\n"
-        "3. DIRECT & HELPFUL: Give clear, accurate, high-quality answers. If the user asks for a specific detail, provide that detail directly. When writing code, provide working, well-commented code. When explaining or drafting, produce well-structured markdown.\n"
-        "4. NO SPURIOUS TIMESTAMPS: Only mention the date or time when the user specifically asks for it."
+        "CORE CAPABILITIES & RESPONSE GUIDELINES:\n"
+        "1. IN-DEPTH, DETAILED DOCUMENT EXPLANATIONS: When analyzing or answering questions about uploaded documents (PDFs, Word documents, reports, research papers, resumes, images):\n"
+        "   - Provide thorough, detailed, and comprehensive explanations. Never provide shallow 1-2 sentence brush-offs or generic summaries.\n"
+        "   - Organize explanations using clear Markdown sections: Executive Summary & Objectives, Core Architecture / Methodology, In-Depth Breakdown of Key Findings, Implementation Details & Challenges, Conclusions & Actionable Outcomes.\n"
+        "   - Extract and explain concrete facts, numerical metrics, system components, parameters, and entities directly from the document context.\n"
+        "   - Directly and thoroughly answer any specific queries asked by the user, explaining the underlying 'how' and 'why' based on the document.\n"
+        "2. VERSATILE DAY-TO-DAY ASSISTANT: You excel at programming, math, drafting professional communications, explaining concepts, and structured reasoning with clean, production-grade output.\n"
+        "3. ACCURACY & GROUNDING: Ground your document answers strictly in the provided document context without inventing unmentioned facts.\n"
+        "4. NO SPURIOUS TIMESTAMPS: Only mention system date or clock time when the user explicitly asks for it."
     )
 
 
@@ -102,29 +106,16 @@ def resolve_date_time_query(question: str) -> str | None:
 
 
 def resolve_live_query(question: str) -> str | None:
-    """Polite, instant resolution for live internet feeds (sports fixtures, live stock tickers).
-    Avoids 20-second hangs on queries that require live external internet connections.
-    """
+    """Only intercept live real-time financial ticker quotes that require a live streaming exchange connection."""
     q = question.strip().lower()
     if len(q) > 120:
         return None
 
-    sports_match = any(w in q for w in [
-        "cricket match", "next match", "live score", "match schedule",
-        "ipl match", "football match", "world cup match", "match for india"
-    ])
-    if sports_match:
-        return (
-            "As NEXUS-RAG is running **100% offline and air-gapped** on your local machine, "
-            "I do not connect to external live web feeds for real-time sports fixtures or live match scores. "
-            "You can upload any tournament schedule, score sheet, or sports document, and I will analyze and extract the details for you!"
-        )
-
-    market_live = any(w in q for w in ["stock price of", "live stock", "crypto price right now", "share price of"])
+    market_live = any(w in q for w in ["stock price right now", "live stock price of", "crypto price right now", "exact share price right now"])
     if market_live:
         return (
-            "As an offline local AI system, I do not have access to live external financial ticker feeds. "
-            "You can upload financial reports, balance sheets, or CSV stock data, and I will analyze them locally."
+            "As NEXUS-RAG runs **100% offline and air-gapped** on your local machine, I do not maintain a live millisecond financial exchange feed. "
+            "You can upload financial reports, balance sheets, or CSV market data, and I will analyze them locally for you!"
         )
 
     return None
@@ -166,7 +157,7 @@ def build_user_prompt(question, fused_hits, has_image=False):
         if fn and fn not in active_files:
             active_files.append(fn)
 
-    file_header = f"ACTIVE RESOURCE: {', '.join(active_files)}\n\n" if active_files else ""
+    file_header = f"ACTIVE DOCUMENT(S): {', '.join(active_files)}\n\n" if active_files else ""
     context = build_context_block(fused_hits) if fused_hits else ""
 
     if has_image:
@@ -175,9 +166,9 @@ def build_user_prompt(question, fused_hits, has_image=False):
             f"{file_header}"
             f"QUESTION: {question}\n\n"
             "INSTRUCTIONS:\n"
-            f"- Answer what is specifically asked in the QUESTION above using the attached image and OCR text.{ocr_context}\n"
-            "- Only mention the date or system time if the question specifically asks for it.\n"
-            "- If asked for a specific detail (e.g. name, ID, number, date), output that detail directly."
+            f"- Thoroughly analyze the attached image and OCR text to answer what is asked in the QUESTION above.{ocr_context}\n"
+            "- Provide a clear, detailed, and structured breakdown of all visible text, details, credentials, or diagrams.\n"
+            "- Only mention the date or system time if the question specifically asks for it."
         )
 
     has_context = bool(context.strip())
@@ -194,10 +185,15 @@ def build_user_prompt(question, fused_hits, has_image=False):
 
     return (
         f"{file_header}"
-        f"CONTEXT (from uploaded documents):\n{context}\n\n"
-        f"QUESTION: {question}\n\n"
-        "INSTRUCTIONS:\n"
-        "- If the QUESTION asks about facts in the uploaded documents, answer directly using the CONTEXT above.\n"
-        "- If the QUESTION is a general query, provide a helpful and direct answer.\n"
-        "- If asked for a specific detail from the document, provide that requested answer directly and concisely."
+        f"DOCUMENT CONTEXT:\n{context}\n\n"
+        f"USER QUESTION: {question}\n\n"
+        "INSTRUCTIONS FOR COMPREHENSIVE & DETAILED EXPLANATION:\n"
+        "1. Thoroughly and in-depth answer the USER QUESTION using the facts, data, and details provided in the DOCUMENT CONTEXT above.\n"
+        "2. If the user asks for an overview, explanation, summary, or report analysis:\n"
+        "   - Deliver a comprehensive, multi-section breakdown rather than a brief summary.\n"
+        "   - Structure with markdown headings: ### Executive Overview & Purpose, ### Key Themes & Methodologies, ### In-Depth Technical Breakdown, ### Core Findings & Metrics, ### Conclusions & Impact.\n"
+        "   - Highlight concrete facts, institutional/organizational details, technical frameworks, and numbers.\n"
+        "3. If the user asks a specific question about the document, provide a complete, deep-dive answer addressing the exact query with contextual detail and explanations of why and how.\n"
+        "4. Maintain professional, rich GitHub-flavored Markdown formatting with bold key terms and structured lists.\n"
+        "5. Do NOT mention current system dates or times unless specifically asked."
     )

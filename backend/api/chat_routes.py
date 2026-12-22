@@ -165,28 +165,100 @@ def _fmt_hits(hits):
 
 
 def _is_doc_reference_query(question: str) -> bool:
-    """Check if the user question is asking about an attached or previously uploaded document/image."""
+    """Check if the user question is asking about an attached or previously uploaded document/report/image."""
     q_lower = question.lower()
     ref_indicators = (
         "this file", "the file", "attached file", "this document", "the document",
         "this image", "the image", "attached image", "this picture", "the picture",
+        "the report", "this report", "in the report", "about the report", "of the report",
         "the card", "this card", "the slide", "this slide", "the chart", "this chart",
-        "the diagram", "this diagram", "in the pdf", "in the doc",
+        "the diagram", "this diagram", "in the pdf", "in the doc", "the pdf", "this pdf",
+        "the doc", "this doc", "the docx", "the paper", "this paper", "the presentation",
+        "the project", "this project", "about this project", "project report",
         "summarize it", "explain it", "what does it say", "read it", "what is on it",
+        "give me overview", "give me the overview", "overview of", "overview of this",
+        "give summary", "brief summary", "detailed explanation", "explain this",
         "extract", "pan card", "aadhaar", "invoice", "receipt", "resume", "table above",
         "according to the document", "mentioned in the slide", "from the file",
         "what are the key challenges", "date in the document", "date on the card",
         "issue date", "expiry date", "name on the card", "name in the document",
-        "what is the total", "who is the issuer", "details of this", "details",
-        "tell me about this", "what is this", "information", "verify", "who is this",
-        "what does this image", "what does this document", "about this", "describe"
+        "what is the total", "who is the issuer", "details of this", "details of this document",
+        "tell me about this document", "tell me about this pdf", "tell me about this image",
+        "tell me about this file", "what is this document", "information from this document",
+        "what does this image", "what does this document"
     )
     return any(kw in q_lower for kw in ref_indicators)
 
 
+async def _distill_document_chunks(doc_id: str, raw_items: list, question: str, max_chars: int = 16000) -> list:
+    """Intelligently distill chunks from a large document (40-50+ pages) so it provides
+    a thorough, detailed representation (structural overview + deep semantic relevance)
+    while fitting within the local model's GPU prefill window and context budget.
+    """
+    if len(raw_items) <= 12:
+        return raw_items
+
+    def _chunk_num(item):
+        cid = item.get("id") or ""
+        m = re.search(r':t(\d+)$', cid)
+        if m:
+            return int(m.group(1))
+        return item.get("metadata", {}).get("page", 0)
+
+    raw_items.sort(key=_chunk_num)
+    n = len(raw_items)
+    selected_by_id = {}
+
+    # A. Always include initial executive chunks (Title, Abstract, Table of Contents, Problem Statement)
+    for it in raw_items[:min(3, n)]:
+        selected_by_id[it["id"]] = it
+
+    # B. Always include concluding chunks (Summary, Recommendations, Conclusions)
+    if n > 5:
+        for it in raw_items[max(0, n - 2):]:
+            selected_by_id[it["id"]] = it
+
+    # C. Query semantic vector similarity for the user's question within this document
+    q_clean = (question or "").strip()
+    if not q_clean or len(q_clean) < 3:
+        q_clean = "executive overview technical architecture key findings methodology conclusion"
+    try:
+        q_emb = (await embeddings.embed_texts([q_clean]))[0]
+        sem_hits = chroma_client.query_text_by_doc(q_emb, k=min(10, n), doc_id=doc_id)
+        for h in sem_hits:
+            cid = h.get("id")
+            match = next((item for item in raw_items if item["id"] == cid), None)
+            if match:
+                selected_by_id[cid] = match
+    except Exception:
+        pass
+
+    # D. Evenly distributed milestone structural chunks across the body
+    step = max(3, n // 8)
+    for idx in range(3, n - 2, step):
+        it = raw_items[idx]
+        selected_by_id[it["id"]] = it
+
+    # E. Sort chronologically by document position so context flows naturally
+    distilled = list(selected_by_id.values())
+    distilled.sort(key=_chunk_num)
+
+    # F. Budget check: cap at max_chars to guarantee instant GPU prefill
+    budget_chunks = []
+    current_len = 0
+    for ch in distilled:
+        doc_len = len(ch.get("document") or "")
+        if current_len + doc_len > max_chars and budget_chunks:
+            break
+        budget_chunks.append(ch)
+        current_len += doc_len
+
+    return budget_chunks
+
+
 async def _resolve_attached_and_referenced_chunks(user_id: str, question: str, attachments: list, conv_id: str | None) -> list:
     """Resolve chunks for any directly attached documents or documents explicitly
-    referenced in the question/conversation, ensuring 100% accurate extraction.
+    referenced in the question/conversation, ensuring 100% accurate extraction and fast GPU inference.
     """
     targets = []
     seen_target_ids = set()
@@ -217,13 +289,13 @@ async def _resolve_attached_and_referenced_chunks(user_id: str, question: str, a
             seen_target_ids.add(did)
             targets.append({"doc_id": did, "filename": fname})
 
-    # 3. Only check past attachments in conversation IF the user's question explicitly references a document
-    if not targets and conv_id and _is_doc_reference_query(question):
-        prev = await db.messages.find(
+    # 3. Check past attachments in conversation if the conversation has active documents
+    if not targets and conv_id:
+        prev_msgs = await db.messages.find(
             {"conversation_id": conv_id, "attachments": {"$exists": True, "$ne": []}}
-        ).sort("created_at", -1).to_list(1)
-        if prev:
-            for a in prev[0].get("attachments", []):
+        ).sort("created_at", -1).to_list(10)
+        for prev in prev_msgs:
+            for a in prev.get("attachments", []):
                 did = a.get("doc_id") or a.get("id")
                 fn = a.get("name") or a.get("filename")
                 if did and did not in seen_target_ids:
@@ -234,8 +306,10 @@ async def _resolve_attached_and_referenced_chunks(user_id: str, question: str, a
                     if doc and doc["id"] not in seen_target_ids:
                         seen_target_ids.add(doc["id"])
                         targets.append({"doc_id": doc["id"], "filename": fn})
+            if targets:
+                break
 
-    # 4. If still no target found, and user specifically asks about "the file/document/image", fallback to user's most recent document
+    # 4. If still no target found, and user specifically asks about "the file/document/report/image", fallback to user's most recent document
     if not targets and _is_doc_reference_query(question) and user_docs:
         latest = user_docs[0]
         targets.append({"doc_id": latest["id"], "filename": latest.get("filename")})
@@ -259,6 +333,7 @@ async def _resolve_attached_and_referenced_chunks(user_id: str, question: str, a
                 break
             await asyncio.sleep(0.08)
 
+        raw_items = []
         # A. Query ChromaDB by doc_id
         try:
             res_t = chroma_client.text_collection().get(where={"doc_id": doc_id})
@@ -269,7 +344,7 @@ async def _resolve_attached_and_referenced_chunks(user_id: str, question: str, a
                         m["filename"] = fname
                     if not m.get("doc_id"):
                         m["doc_id"] = doc_id
-                    collected_chunks.append({
+                    raw_items.append({
                         "id": cid,
                         "document": doc_text,
                         "metadata": m,
@@ -281,8 +356,8 @@ async def _resolve_attached_and_referenced_chunks(user_id: str, question: str, a
         except Exception:
             pass
 
-        # B. Fallback: If Chroma text collection has no chunks for this doc_id yet, load raw text or OCR directly for this specific document
-        if not collected_chunks:
+        # B. Fallback: If Chroma text collection has no chunks for this doc_id yet, load raw text or OCR directly
+        if not raw_items:
             doc_rec = await db.documents.find_one({"id": doc_id})
             raw_text = doc_rec.get("raw_text") if doc_rec else None
             if not raw_text:
@@ -299,7 +374,7 @@ async def _resolve_attached_and_referenced_chunks(user_id: str, question: str, a
             if raw_text:
                 chunks = chunking.chunk_text(raw_text, 800, 100)
                 for i, ch in enumerate(chunks):
-                    collected_chunks.append({
+                    raw_items.append({
                         "id": f"{doc_id}:fallback:t{i}",
                         "document": ch,
                         "metadata": {
@@ -313,6 +388,10 @@ async def _resolve_attached_and_referenced_chunks(user_id: str, question: str, a
                         "text_rank": 1,
                         "visual_rank": None,
                     })
+
+        if raw_items:
+            distilled = await _distill_document_chunks(doc_id, raw_items, question, max_chars=16000)
+            collected_chunks.extend(distilled)
 
     return collected_chunks
 
@@ -532,54 +611,52 @@ async def stream(request: Request, user: dict = Depends(get_current_user)):
                 return
 
             is_doc_q = _is_doc_reference_query(question)
+            has_attachments = bool(attachments)
+            
+            # Check if user explicitly mentioned an existing document by filename or stem
+            has_doc_mention = False
+            user_docs = await db.documents.find({"user_id": user["id"]}).sort("created_at", -1).to_list(100)
+            q_lower = question.lower()
+            for d in user_docs:
+                fname = d.get("filename", "")
+                stem = os.path.splitext(fname)[0].lower()
+                if fname.lower() in q_lower or (len(stem) >= 4 and stem in q_lower):
+                    has_doc_mention = True
+                    break
 
-            if attachments:
-                # Fast path: user attached specific file(s) or images.
+            is_doc_task = has_attachments or is_doc_q or has_doc_mention
+
+            if has_attachments:
+                # Fast path: user attached specific file(s) or images
                 t_embed = 0.0
                 t1 = time.perf_counter()
                 fused = await _resolve_attached_and_referenced_chunks(user["id"], question, attachments, conv_id)
                 t_retrieve = time.perf_counter() - t1
                 text_hits, visual_hits = [], []
-            elif not is_doc_q and any(k in question.lower() for k in (
-                "write", "draft", "code", "program", "function", "script",
-                "calculate", "convert", "solve", "explain", "how to", "what is", "why",
-                "difference between", "summary of", "create", "generate", "tips for", "suggest", "email", "letter"
-            )):
-                # High-speed fast path for general coding, drafting, math, and concepts (skips visual CLIP query)
-                t_emb_0 = time.perf_counter()
-                q_text_emb = (await embeddings.embed_texts([question]))[0]
-                t_embed = time.perf_counter() - t_emb_0
-
+            elif is_doc_task:
+                # User asked about an uploaded document / report / image
+                t_embed = 0.0
                 t1 = time.perf_counter()
-                text_hits = chroma_client.query_text(q_text_emb, 2, user["id"], collection)
-                t_retrieve = time.perf_counter() - t1
-                visual_hits = []
-                # Only keep chunks if they have genuine semantic relevance (score >= 0.35)
-                fused = [h for h in text_hits if (h.get("score") is not None and h.get("score") >= 0.35)]
-            else:
-                # Dual-path RRF search for document-specific questions
-                t_emb_0 = time.perf_counter()
-                q_text_emb = (await embeddings.embed_texts([question]))[0]
-                q_clip_emb = (await embeddings.embed_clip_text([question]))[0]
-                t_embed = time.perf_counter() - t_emb_0
-
-                t1 = time.perf_counter()
-                text_hits = chroma_client.query_text(q_text_emb, top_k, user["id"], collection)
-                visual_hits = chroma_client.query_visual(q_clip_emb, top_k, user["id"], collection)
-                fused = rrf_fuse(text_hits, visual_hits,
-                                 w_text=cfg["rrf_text_weight"], w_visual=cfg["rrf_visual_weight"])[:top_k]
-
-                target_chunks = await _resolve_attached_and_referenced_chunks(user["id"], question, attachments, conv_id)
-                if target_chunks:
-                    fused = target_chunks
+                fused = await _resolve_attached_and_referenced_chunks(user["id"], question, attachments, conv_id)
+                if not fused:
+                    t_emb_0 = time.perf_counter()
+                    q_text_emb = (await embeddings.embed_texts([question]))[0]
+                    t_embed = time.perf_counter() - t_emb_0
+                    text_hits = chroma_client.query_text(q_text_emb, top_k, user["id"], collection)
+                    fused = [h for h in text_hits if (h.get("score") is not None and h.get("score") >= 0.28)]
+                    visual_hits = []
                 else:
-                    min_score = 0.05 if is_doc_q else 0.28
-                    fused = [h for h in fused if (h.get("score") is not None and h.get("score") >= min_score)]
-                    if not fused and is_doc_q:
-                        fallback_chunks = await _resolve_attached_and_referenced_chunks(user["id"], "the document", attachments, conv_id)
-                        if fallback_chunks:
-                            fused = fallback_chunks[:top_k]
+                    text_hits, visual_hits = [], []
                 t_retrieve = time.perf_counter() - t1
+            else:
+                # ZERO-LATENCY FAST PATH FOR GENERAL WORLD KNOWLEDGE:
+                # Current affairs, who is PM / CM, movie releases, sports, general knowledge,
+                # programming, math, logic, definitions, drafting, explanations.
+                # NO slow visual CLIP embedding! NO polluting context with random resumes/Aadhaars!
+                t_embed = 0.0
+                t_retrieve = 0.0
+                text_hits, visual_hits = [], []
+                fused = []
 
             rankings = {
                 "text": _fmt_hits(text_hits),

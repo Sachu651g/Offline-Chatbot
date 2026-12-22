@@ -124,7 +124,7 @@ async def stream_chat(system_prompt: str, history: list, user_prompt: str, host=
     messages.append(user_msg)
 
     payload = {"model": target_model, "messages": messages, "stream": True,
-               "options": {"num_ctx": 4096}}
+               "options": {"num_ctx": 8192, "num_predict": 2048}}
     async with httpx.AsyncClient(timeout=None) as client:
         async with client.stream("POST", f"{_host(host)}/api/chat", json=payload) as resp:
             if resp.status_code != 200:

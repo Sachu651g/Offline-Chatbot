@@ -60,6 +60,12 @@ def query_text(embedding, k, user_id, collection=None):
     return _query(text_collection(), embedding, k, where)
 
 
+def query_text_by_doc(embedding, k, doc_id):
+    """Retrieve top-k chunks specifically within a single document by doc_id."""
+    where = {"doc_id": doc_id}
+    return _query(text_collection(), embedding, k, where)
+
+
 def query_visual(embedding, k, user_id, collection=None):
     where = {"user_id": user_id}
     if collection:
